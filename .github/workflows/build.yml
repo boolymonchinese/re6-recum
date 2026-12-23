@@ -1,5 +1,13 @@
 name: build
 
+# Builds the ARM64 APK. From a phone: Actions > build > Run workflow, then download the APK from the run's page (or
+# from the "ci-latest" pre-release with "publish" ticked). See docs/mali-g720.md.
+#
+# Signing: with the repository secrets RELEASE_KEYSTORE_B64 and RELEASE_KS_PASS (key alias re6port, the same ones
+# release.yml uses) the APK is signed with your key. Without them it gets a debug key kept in the Actions cache; if
+# GitHub drops that cache (after about 7 days unused) the next APK has another key and can't be installed over the old
+# one.
+
 on:
   push:
     branches: [main]
@@ -181,17 +189,3 @@ jobs:
           gh release create ci-latest apk/*.apk -R "$GITHUB_REPOSITORY" --prerelease --target "$GITHUB_SHA" \
             --title "Latest CI build (${GITHUB_SHA::7})" \
             --notes "Untested build of $GITHUB_SHA. You need your own extracted game files (see the README)."
-       with:
-          path: third_party/ffmpeg-android
-          key: ffmpeg-android-${{ hashFiles('tools/build_ffmpeg.sh') }}
-      - name: FFmpeg (video fallback)
-        run: bash tools/build_ffmpeg.sh
-      - name: Build APK
-        env:
-          LUA_LAB: '1'
-        run: bash tools/build_apk.sh
-      - uses: actions/upload-artifact@v4
-        with:
-          name: re6port
-          path: build/re6port.apk
-          if-no-files-found: error
