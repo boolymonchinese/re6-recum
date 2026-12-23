@@ -5,15 +5,80 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      optimized:
+        description: 'Optimized build (-O3, not debuggable): the one to judge speed with'
+        type: boolean
+        default: true
+      publish:
+        description: 'Also put the APK in the "ci-latest" pre-release (public if the repository is)'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  apk:
+  host-tests:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+      - name: Unpack re6-recomp-mali.zip over the checkout, if one was uploaded to the repository root
+        run: |
+          zips=(re6-recomp-mali*.zip)  # (a phone may save it as "re6-recomp-mali (1).zip")
+          if [ -f "${zips[0]}" ]; then
+            unzip -q -o "${zips[0]}" -d "$RUNNER_TEMP/zip"
+            cp -a "$RUNNER_TEMP/zip/re6-recomp/." .
+            echo "::notice::Building from ${zips[0]}: its files replace the repository's"
+          fi
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: C++ tests (the logic that runs without a phone)
+        run: |
+          out="${RUNNER_TEMP:-/tmp}/cpp-tests"
+          mkdir -p "$out/cachedir"
+          g++ -std=c++17 -Wall -Wextra -Werror tools/tests/frame_policy_test.cpp -o "$out/frame_policy"
+          "$out/frame_policy"
+          g++ -std=c++20 -I runtime/src tools/tests/texture_layout_test.cpp runtime/src/nnsdk/nvn/layout.cpp -o "$out/layout"
+          "$out/layout"
+          g++ -std=c++20 tools/tests/screen_projection_test.cpp -o "$out/projection"
+          "$out/projection"
+          g++ -std=c++20 -pthread -I runtime/src tools/tests/activity_state_test.cpp -o "$out/activity"
+          "$out/activity"
+          g++ -std=c++20 -I runtime/src -I runtime/recompiler tools/tests/cache_files_test.cpp \
+            runtime/src/nnsdk/nvn/spirv_cache.cpp -o "$out/cache"
+          "$out/cache" "$out/cachedir"
+      - name: Java tests
+        run: |
+          out="${RUNNER_TEMP:-/tmp}/java-tests"
+          java_dir=android/java/io/github/iamwilmar/mhriseport
+          javac -encoding UTF-8 -d "$out" "$java_dir/Ini.java" "$java_dir/GraphicsPreset.java" tools/tests/GraphicsPresetTest.java
+          java -cp "$out" io.github.iamwilmar.mhriseport.GraphicsPresetTest
+
+  apk:
+    needs: host-tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      # Pushes and pull requests keep the debuggable test build; a manual run is optimized unless unticked.
+      OPTIMIZED: ${{ (github.event_name == 'workflow_dispatch' && inputs.optimized) && '1' || '0' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unpack re6-recomp-mali.zip over the checkout, if one was uploaded to the repository root
+        run: |
+          zips=(re6-recomp-mali*.zip)  # (a phone may save it as "re6-recomp-mali (1).zip")
+          if [ -f "${zips[0]}" ]; then
+            unzip -q -o "${zips[0]}" -d "$RUNNER_TEMP/zip"
+            cp -a "$RUNNER_TEMP/zip/re6-recomp/." .
+            echo "::notice::Building from ${zips[0]}: its files replace the repository's"
+          fi
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -23,6 +88,23 @@ jobs:
           SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           yes | "$SDKM" --licenses > /dev/null || true
           "$SDKM" "ndk;28.2.13676358" "build-tools;35.0.0" "platforms;android-33" > /dev/null
+      - name: Compiler cache
+        run: |
+          if command -v ccache > /dev/null || sudo apt-get install -y ccache > /dev/null; then
+            {
+              echo "CMAKE_C_COMPILER_LAUNCHER=ccache"
+              echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache"
+              echo "CCACHE_DIR=$HOME/.ccache"
+              echo "CCACHE_MAXSIZE=1G"
+            } >> "$GITHUB_ENV"
+          else
+            echo "::warning::ccache isn't available; building without it"
+          fi
+      - uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ env.OPTIMIZED }}-${{ github.sha }}
+          restore-keys: ccache-${{ env.OPTIMIZED }}-
       - name: Third-party sources
         run: bash tools/setup.sh
       - name: Runtime compute shaders
@@ -35,6 +117,71 @@ jobs:
       - name: FFmpeg cache
         uses: actions/cache@v4
         with:
+          path: third_party/ffmpeg-android
+          key: ffmpeg-android-${{ hashFiles('tools/build_ffmpeg.sh') }}
+      - name: FFmpeg (video fallback)
+        run: bash tools/build_ffmpeg.sh
+      - name: Debug signing key (kept between runs, so a new APK installs over the old one)
+        if: github.event_name != 'pull_request'
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: debug-keystore-v1
+      - name: Build APK
+        env:
+          LUA_LAB: '1'
+          KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_B64 }}
+          KS_PASS: ${{ secrets.RELEASE_KS_PASS }}
+        run: |
+          name="re6port-${GITHUB_SHA::7}"
+          if [ "$OPTIMIZED" = 1 ]; then export RELEASE=1; name="$name-optimized"; fi
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KS_PASS" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            export KEYSTORE="$RUNNER_TEMP/release.jks" KEY_ALIAS=re6port
+            signed="your key (RELEASE_KEYSTORE_B64)"
+          else
+            unset KS_PASS
+            signed="a debug key from the Actions cache"
+          fi
+          APK_OUT="$PWD/build/$name.apk" bash tools/build_apk.sh
+          rm -f "$RUNNER_TEMP/release.jks"
+          {
+            echo "### $name.apk"
+            echo "- size: $(du -h "build/$name.apk" | cut -f1)"
+            echo "- sha256: \`$(sha256sum "build/$name.apk" | cut -d' ' -f1)\`"
+            echo "- signed with $signed"
+            echo "- built, not run: check it on the phone"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "APK_NAME=$name" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.APK_NAME }}
+          path: build/${{ env.APK_NAME }}.apk
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+
+  publish:
+    needs: apk
+    if: github.event_name == 'workflow_dispatch' && inputs.publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: apk
+          merge-multiple: true
+      - name: Replace the ci-latest pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete ci-latest -R "$GITHUB_REPOSITORY" --yes --cleanup-tag || true
+          gh release create ci-latest apk/*.apk -R "$GITHUB_REPOSITORY" --prerelease --target "$GITHUB_SHA" \
+            --title "Latest CI build (${GITHUB_SHA::7})" \
+            --notes "Untested build of $GITHUB_SHA. You need your own extracted game files (see the README)."
+       with:
           path: third_party/ffmpeg-android
           key: ffmpeg-android-${{ hashFiles('tools/build_ffmpeg.sh') }}
       - name: FFmpeg (video fallback)
