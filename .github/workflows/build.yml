@@ -135,6 +135,150 @@ jobs:
         with:
           path: ~/.android/debug.keystore
           key: debug-keystore-v1
+name: build
+
+# Builds the ARM64 APK and puts it on the Releases page (release "build-N"): on every push to main and on Actions >
+# build > Run workflow. Pull requests are only built. The releases of a public repository are public.
+# See docs/mali-g720.md.
+#
+# Signing: with the repository secrets RELEASE_KEYSTORE_B64 and RELEASE_KS_PASS (key alias re6port, the same ones
+# release.yml uses) the APK is signed with your key. Without them it gets a debug key kept in the Actions cache; if
+# GitHub drops that cache (after about 7 days unused) the next APK has another key and can't be installed over the old
+# one.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      optimized:
+        description: 'Optimized build (-O3, not debuggable): the one to judge speed with'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unpack re6-recomp-mali.zip over the checkout, if one was uploaded to the repository root
+        run: |
+          zips=(re6-recomp-mali*.zip)  # (a phone may save it as "re6-recomp-mali (1).zip")
+          if [ "${#zips[@]}" -gt 1 ]; then
+            echo "::error::More than one re6-recomp-mali*.zip in the repository root (${zips[*]}): delete the old one"
+            exit 1
+          fi
+          if [ -f "${zips[0]}" ]; then
+            unzip -q -o "${zips[0]}" -d "$RUNNER_TEMP/zip"
+            cp -a "$RUNNER_TEMP/zip/re6-recomp/." .
+            echo "::notice::Building from ${zips[0]}: its files replace the repository's"
+          fi
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: C++ tests (the logic that runs without a phone)
+        run: |
+          out="${RUNNER_TEMP:-/tmp}/cpp-tests"
+          mkdir -p "$out/cachedir"
+          g++ -std=c++17 -Wall -Wextra -Werror tools/tests/frame_policy_test.cpp -o "$out/frame_policy"
+          "$out/frame_policy"
+          g++ -std=c++20 -I runtime/src tools/tests/texture_layout_test.cpp runtime/src/nnsdk/nvn/layout.cpp -o "$out/layout"
+          "$out/layout"
+          g++ -std=c++17 -Wall -Wextra -Werror tools/tests/render_health_test.cpp -o "$out/render_health"
+          "$out/render_health"
+          g++ -std=c++20 tools/tests/screen_projection_test.cpp -o "$out/projection"
+          "$out/projection"
+          g++ -std=c++20 -pthread -I runtime/src tools/tests/activity_state_test.cpp -o "$out/activity"
+          "$out/activity"
+          g++ -std=c++20 -I runtime/src -I runtime/recompiler tools/tests/cache_files_test.cpp \
+            runtime/src/nnsdk/nvn/spirv_cache.cpp -o "$out/cache"
+          "$out/cache" "$out/cachedir"
+      - name: Java tests
+        run: |
+          out="${RUNNER_TEMP:-/tmp}/java-tests"
+          java_dir=android/java/io/github/iamwilmar/mhriseport
+          javac -encoding UTF-8 -d "$out" "$java_dir/Ini.java" "$java_dir/GraphicsPreset.java" tools/tests/GraphicsPresetTest.java
+          java -cp "$out" io.github.iamwilmar.mhriseport.GraphicsPresetTest
+
+  apk:
+    needs: host-tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      # Optimized for whatever ends up in a release; pull requests, and a manual run with it unticked, get the debuggable build.
+      OPTIMIZED: ${{ (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && !inputs.optimized)) && '0' || '1' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unpack re6-recomp-mali.zip over the checkout, if one was uploaded to the repository root
+        run: |
+          zips=(re6-recomp-mali*.zip)  # (a phone may save it as "re6-recomp-mali (1).zip")
+          if [ "${#zips[@]}" -gt 1 ]; then
+            echo "::error::More than one re6-recomp-mali*.zip in the repository root (${zips[*]}): delete the old one"
+            exit 1
+          fi
+          if [ -f "${zips[0]}" ]; then
+            unzip -q -o "${zips[0]}" -d "$RUNNER_TEMP/zip"
+            cp -a "$RUNNER_TEMP/zip/re6-recomp/." .
+            echo "::notice::Building from ${zips[0]}: its files replace the repository's"
+          fi
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Android SDK packages
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "ndk;28.2.13676358" "build-tools;35.0.0" "platforms;android-33" > /dev/null
+      - name: Compiler cache
+        run: |
+          if command -v ccache > /dev/null || sudo apt-get install -y ccache > /dev/null; then
+            {
+              echo "CMAKE_C_COMPILER_LAUNCHER=ccache"
+              echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache"
+              echo "CCACHE_DIR=$HOME/.ccache"
+              echo "CCACHE_MAXSIZE=1G"
+            } >> "$GITHUB_ENV"
+          else
+            echo "::warning::ccache isn't available; building without it"
+          fi
+      - uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ env.OPTIMIZED }}-${{ github.sha }}
+          restore-keys: ccache-${{ env.OPTIMIZED }}-
+      - name: Third-party sources
+        run: bash tools/setup.sh
+      - name: Runtime compute shaders
+        run: bash tools/shaders.sh
+      - name: Mod archive library cache
+        uses: actions/cache@v4
+        with:
+          path: build/mod-dependencies
+          key: mod-dependencies-${{ hashFiles('tools/mod_archive_dependency.py') }}
+      - name: FFmpeg cache
+        uses: actions/cache@v4
+        with:
+          path: third_party/ffmpeg-android
+          key: ffmpeg-android-${{ hashFiles('tools/build_ffmpeg.sh') }}
+      - name: FFmpeg (video fallback)
+        run: bash tools/build_ffmpeg.sh
+      - name: Debug signing key (kept between runs, so a new APK installs over the old one)
+        if: github.event_name != 'pull_request'
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: debug-keystore-v1
       - name: Build APK
         env:
           LUA_LAB: '1'
@@ -161,6 +305,39 @@ jobs:
             echo "- built, not run: check it on the phone"
           } >> "$GITHUB_STEP_SUMMARY"
           echo "APK_NAME=$name" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.APK_NAME }}
+          path: build/${{ env.APK_NAME }}.apk
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+
+  release:
+    needs: apk
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: apk
+          merge-multiple: true
+      - name: Put the APK in a release of its own
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="build-$GITHUB_RUN_NUMBER"
+          gh release view "$tag" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1 ||
+            gh release create "$tag" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
+              --title "Build $GITHUB_RUN_NUMBER" \
+              --notes "Built from $GITHUB_SHA, not tested on a phone. You need your own extracted game files (see the README)."
+          gh release upload "$tag" apk/*.apk -R "$GITHUB_REPOSITORY" --clobber
+          echo "Download: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$tag" >> "$GITHUB_STEP_SUMMARY"
+
+$name" >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ env.APK_NAME }}
